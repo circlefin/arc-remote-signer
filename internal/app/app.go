@@ -16,17 +16,21 @@ package app
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/circlefin/arc-remote-signer/internal/app/metrics"
 	enclaveProvider "github.com/circlefin/arc-remote-signer/internal/app/provider/enclave"
 	"github.com/circlefin/arc-remote-signer/internal/app/provider/secrets"
 	"github.com/circlefin/arc-remote-signer/internal/app/public"
+	watermarkrepository "github.com/circlefin/arc-remote-signer/internal/app/repository/watermark"
 	signerv1 "github.com/circlefin/arc-remote-signer/internal/app/service/signer/v1"
+	signerv2service "github.com/circlefin/arc-remote-signer/internal/app/service/signer/v2"
 	"github.com/circlefin/arc-remote-signer/internal/common/lifecycle"
 	"github.com/circlefin/arc-remote-signer/internal/common/logging"
 	"github.com/circlefin/arc-remote-signer/internal/common/metric"
 	"github.com/circlefin/arc-remote-signer/internal/common/telemetry"
+	"github.com/circlefin/arc-remote-signer/internal/common/watermark"
 	"github.com/circlefin/arc-remote-signer/proto/pb"
 	"gopkg.in/DataDog/dd-trace-go.v1/profiler"
 )
@@ -36,6 +40,12 @@ type metricProviders struct {
 	api        metric.APIStatsService
 	prometheus *metric.Prometheus
 }
+
+type signerWatermarkRepository interface {
+	watermark.OwnedAdvancer
+	signerv2service.HeightOwnerReader
+}
+type watermarkRepositoryFactory func(aws.Config, string, []byte) (signerWatermarkRepository, error)
 
 var _logger *logging.Logger
 
@@ -50,6 +60,9 @@ func getLogger() *logging.Logger {
 // Run the application.
 func Run(cfg *Config) {
 	applyBuildPolicy(cfg)
+	if err := cfg.Service.Lease.Validate(); err != nil {
+		panic(fmt.Errorf("configure leases: %w", err))
+	}
 	ctx := context.Background()
 	logger := getLogger()
 
@@ -99,7 +112,11 @@ func Run(cfg *Config) {
 		panic(err)
 	}
 
+	// The host reads Secrets Manager before it initializes the enclave. The
+	// stored envelope or configured algorithm selects the initialization path.
 	secretPvd := secrets.New(awsConfig)
+
+	logger.Info(ctx, "initializing the services...", nil)
 	initializeKey := newInitializeKeyFunc(
 		cfg.Provider.Enclave,
 		enclavePvd,
@@ -108,11 +125,40 @@ func Run(cfg *Config) {
 		cfg.Provider.AWSKMS.Localstack.Enabled,
 		logger,
 	)
-
-	logger.Info(ctx, "initializing the services...", nil)
-	signerSvc, err := signerv1.New(ctx, cfg.Service.Signer, secretPvd, enclavePvd, initializeKey)
+	signerSvc, err := signerv1.New(
+		ctx,
+		cfg.Service.Signer,
+		secretPvd,
+		enclavePvd,
+		initializeKey,
+	)
 	if err != nil {
 		logger.ErrorErr(ctx, "failed to initialize the signer service", err, nil)
+		panic(err)
+	}
+	validatorPublicKey, err := signerSvc.ValidatorPublicKey()
+	if err != nil {
+		logger.ErrorErr(ctx, "failed to get the validator public key", err, nil)
+		panic(err)
+	}
+	logger.Info(ctx, "initializing the watermark repository", logging.Entries{
+		"tableName": cfg.Provider.DynamoDB.TableName,
+	})
+	signerV2Svc, err := newSignerV2Service(
+		signerSvc,
+		awsConfig,
+		validatorPublicKey,
+		cfg.Provider.DynamoDB.TableName,
+		newWatermarkRepository,
+		cfg.Service.Lease,
+	)
+	if err != nil {
+		logger.ErrorErr(ctx, "failed to initialize the signer v2 service", err, nil)
+		panic(err)
+	}
+
+	if err := signerV2Svc.InitializeLease(ctx); err != nil {
+		logger.ErrorErr(ctx, "failed to load the lease at startup", err, nil)
 		panic(err)
 	}
 
@@ -128,6 +174,7 @@ func Run(cfg *Config) {
 		Env:         cfg.Env,
 		APIStatsSvc: appMetricProviders.api,
 		SignerSvc:   signerSvc,
+		SignerV2Svc: signerV2Svc,
 		Prometheus:  appMetricProviders.prometheus,
 	})
 	if err != nil {
@@ -151,30 +198,69 @@ func Run(cfg *Config) {
 }
 
 func newInitializeKeyFunc(
-	cfg *enclaveProvider.ProviderConfig,
+	enclaveCfg *enclaveProvider.ProviderConfig,
 	enclavePvd pb.EnclaveServiceClient,
 	awsConfig aws.Config,
 	kmsKeyArns []string,
 	kmsLocalstackEnabled bool,
 	logger *logging.Logger,
-) func(context.Context, *pb.SecretEnvelope, pb.Algorithm) (*pb.InitializeResponse, error) {
+) signerv1.InitializeKeyFunc {
 	return func(
 		ctx context.Context,
 		existingKey *pb.SecretEnvelope,
 		generateNew pb.Algorithm,
 	) (*pb.InitializeResponse, error) {
-		startupCtx, cancel := context.WithTimeout(ctx, cfg.StartupTimeout())
+		initCtx, cancel := context.WithTimeout(ctx, enclaveCfg.StartupTimeout())
 		defer cancel()
+
+		logger.Info(initCtx, "initializing the enclave via Initialize RPC...", nil)
 		return initializeEnclave(
-			startupCtx,
+			initCtx,
 			enclavePvd,
 			awsConfig,
 			kmsKeyArns,
 			kmsLocalstackEnabled,
-			enclaveKeySource{existingKey: existingKey, generateNew: generateNew},
+			enclaveKeySource{
+				existingKey: existingKey,
+				generateNew: generateNew,
+			},
 			logger,
 		)
 	}
+}
+
+func newWatermarkRepository(cfg aws.Config, tableName string, validatorPublicKey []byte) (signerWatermarkRepository, error) {
+	return watermarkrepository.New(cfg, tableName, validatorPublicKey)
+}
+
+func newSignerV2Service(
+	base signerv2service.BaseSigner,
+	awsConfig aws.Config,
+	validatorPublicKey []byte,
+	tableName string,
+	repositoryFactory watermarkRepositoryFactory,
+	leaseConfig *signerv2service.LeaseConfig,
+) (*signerv2service.Service, error) {
+	if err := leaseConfig.Validate(); err != nil {
+		return nil, fmt.Errorf("configure leases: %w", err)
+	}
+	repository, err := repositoryFactory(awsConfig, tableName, validatorPublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("create watermark repository: %w", err)
+	}
+	var leases *signerv2service.LeaseDependencies
+	if leaseConfig.IsEnabled() {
+		store, err := watermarkrepository.NewLeaseRepository(awsConfig, tableName, validatorPublicKey)
+		if err != nil {
+			return nil, fmt.Errorf("create lease repository: %w", err)
+		}
+		leases = &signerv2service.LeaseDependencies{Config: leaseConfig, Store: store, HeightOwner: repository}
+	}
+	service, err := signerv2service.New(base, repository, leases)
+	if err != nil {
+		return nil, fmt.Errorf("create signer v2 service: %w", err)
+	}
+	return service, nil
 }
 
 func initializeMetricsProviders(ctx context.Context, metricsCfg *metric.Config) metricProviders {
