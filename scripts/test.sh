@@ -76,23 +76,26 @@ else
     "${PROJECT_DIR}/cmd/..."
 fi
 
+exit_code=0
 if [ "${RUN_IT_TESTS:-false}" = true ]; then
-  # count=1 ensures tests are not cached; helpful if making non src code changes that may affect the test.
-  # Add -coverpkg for integration tests to ensure coverage is properly computed.
-  go test -tags=integration -count=1 -coverpkg=./... -coverprofile="${COVERAGE_DIR}/integration_raw.out" "${PROJECT_DIR}/..." -v 2>&1 | tee /dev/stderr | go-junit-report -set-exit-code -out ${TEST_RESULTS_DIR}/unit-integration-tests-report.xml && true
-  exit_code=$?
-  cp "${COVERAGE_DIR}/integration_raw.out" "${COVERAGE_DIR}/coverage.out"
+  # Preserve a failing go test even when the report generator succeeds.
+  set -o pipefail
+  raw_coverage="${COVERAGE_DIR}/integration_raw.out"
+  go test -tags=integration -count=1 -coverpkg=./... -coverprofile="$raw_coverage" "${PROJECT_DIR}/..." -v 2>&1 |
+    tee /dev/stderr |
+    go-junit-report -set-exit-code -out "${TEST_RESULTS_DIR}/unit-integration-tests-report.xml" || exit_code=$?
 else
-  go test -coverprofile="${COVERAGE_DIR}/unit_raw.out" "${PROJECT_DIR}/..."
-  exit_code=$?
-  cp "${COVERAGE_DIR}/unit_raw.out" "${COVERAGE_DIR}/coverage.out"
+  raw_coverage="${COVERAGE_DIR}/unit_raw.out"
+  go test -coverprofile="$raw_coverage" "${PROJECT_DIR}/..." || exit_code=$?
 fi
 
-if [ $exit_code -ne 0 ]; then
-  . "${BASE_DIR}/export-container-logs.sh"
+if [ "$exit_code" -ne 0 ]; then
+  bash "${BASE_DIR}/export-container-logs.sh" || echo "Failed to export container logs." >&2
   echo "exit on code ${exit_code}"
-  exit $exit_code
+  exit "$exit_code"
 fi
+
+cp "$raw_coverage" "${COVERAGE_DIR}/coverage.out"
 
 # Production app files use a mutually exclusive build tag. Add files that are
 # present only in the production package to the default profile.
