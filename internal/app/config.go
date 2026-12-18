@@ -16,7 +16,9 @@ package app
 import (
 	enclave "github.com/circlefin/arc-remote-signer/internal/app/provider/enclave"
 	"github.com/circlefin/arc-remote-signer/internal/app/provider/secrets"
+	watermarkrepository "github.com/circlefin/arc-remote-signer/internal/app/repository/watermark"
 	signerv1 "github.com/circlefin/arc-remote-signer/internal/app/service/signer/v1"
+	signerv2 "github.com/circlefin/arc-remote-signer/internal/app/service/signer/v2"
 	"github.com/circlefin/arc-remote-signer/internal/common/config"
 	grpcServer "github.com/circlefin/arc-remote-signer/internal/common/grpc/server"
 	"github.com/circlefin/arc-remote-signer/internal/common/metric"
@@ -61,13 +63,20 @@ func (c *Config) GetName() string {
 // ServiceConfig provides configuration for the service.
 type ServiceConfig struct {
 	Signer *signerv1.Config
+	Lease  *signerv2.LeaseConfig `json:"lease" mapstructure:"lease"`
 }
 
 // ProviderConfig lists the providers' config.
 type ProviderConfig struct {
-	Secrets *secrets.Config
-	Enclave *enclave.ProviderConfig
-	AWSKMS  *AWSKMSConfig
+	Secrets  *secrets.Config
+	Enclave  *enclave.ProviderConfig
+	AWSKMS   *AWSKMSConfig
+	DynamoDB *DynamoDBConfig `json:"dynamodb" mapstructure:"dynamodb"`
+}
+
+// DynamoDBConfig selects the shared watermark, lease, and session table.
+type DynamoDBConfig struct {
+	TableName string `json:"tableName" mapstructure:"tableName"`
 }
 
 // AWSKMSConfig contains the KMS settings that the host sends to the enclave.
@@ -104,11 +113,13 @@ func newConfig(
 		Telemetry: telemetry.NewConfig(),
 		Service: &ServiceConfig{
 			Signer: signerv1.NewConfig(),
+			Lease:  &signerv2.LeaseConfig{},
 		},
 		Provider: &ProviderConfig{
-			Secrets: secretsConfig,
-			Enclave: enclave.NewProviderConfig(),
-			AWSKMS:  awsKMSConfig,
+			Secrets:  secretsConfig,
+			Enclave:  enclave.NewProviderConfig(),
+			AWSKMS:   awsKMSConfig,
+			DynamoDB: &DynamoDBConfig{TableName: watermarkrepository.TableName},
 		},
 	}
 }

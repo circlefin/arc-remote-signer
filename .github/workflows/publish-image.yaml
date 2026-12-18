@@ -1,0 +1,273 @@
+name: Publish Image
+
+# Reusable publish workflow. Do not call it from anywhere except publish-docker.yaml.
+#
+# The Cloudsmith OIDC trust is pinned to this file at refs/heads/main through
+# job_workflow_ref, so the steps that hold publishing credentials always come
+# from main, even when the caller is dispatched on a release tag. The tag
+# supplies only the source that is built, and the build jobs have no
+# id-token permission, so tag-controlled code can never request a token.
+#
+# This is a rebuild, not a copy of the internal release image. Each release
+# records the PCRs of its tested enclave image in release-pcrs.json, and the
+# image built here is published only if its enclave.pcr0|1|2 labels match
+# that record. A tag without the file cannot be verified and is refused.
+
+on:
+  workflow_call:
+
+env:
+  REGISTRY: docker.cloudsmith.io
+  IMAGE: docker.cloudsmith.io/circle/arc-network/arc-remote-signer
+  OCI_LAYOUT: /tmp/signer-oci-layout
+
+jobs:
+  guard:
+    name: Check release tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      pcr0: ${{ steps.pcrs.outputs.pcr0 }}
+      pcr1: ${{ steps.pcrs.outputs.pcr1 }}
+      pcr2: ${{ steps.pcrs.outputs.pcr2 }}
+    steps:
+      # Publishing only a tagged commit that is already on main keeps a tag
+      # on an unmerged branch from reaching the public registry.
+      - name: Require a vX.Y.Z tag on main
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          if [ "${GITHUB_REF_TYPE}" != "tag" ] \
+            || [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Dispatch this workflow on a vX.Y.Z tag (ref: ${GITHUB_REF})."
+            exit 1
+          fi
+
+          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...main" --jq .status)"
+          if [ "${status}" != "ahead" ] && [ "${status}" != "identical" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} (${GITHUB_SHA}) is not on main (compare status: ${status})."
+            exit 1
+          fi
+
+          # arc-network is public, so this manifest-only read needs no login.
+          version="${GITHUB_REF_NAME#v}"
+          if out="$(skopeo inspect --raw "docker://${IMAGE}:${version}" 2>&1)"; then
+            echo "::error::${IMAGE}:${version} is already published. Release versions are not republished; cut a new tag."
+            exit 1
+          elif ! grep -q 'manifest unknown' <<<"${out}"; then
+            echo "::error::Could not check whether ${IMAGE}:${version} exists: ${out}"
+            exit 1
+          fi
+
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      # The record comes from the tagged commit, which is already on main, so
+      # it was reviewed in the sync PR that introduced it. Fail closed: a
+      # missing, unreadable, mismatched or malformed record stops the run
+      # before anything is built.
+      - name: Read the recorded release PCRs
+        id: pcrs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          recorded="${RUNNER_TEMP}/release-pcrs.json"
+          if ! gh api -H "Accept: application/vnd.github.raw+json" \
+            "repos/${GITHUB_REPOSITORY}/contents/release-pcrs.json?ref=${GITHUB_SHA}" > "${recorded}"; then
+            echo "::error::Could not read release-pcrs.json at ${GITHUB_REF_NAME}. Only releases that record their PCRs can be published."
+            exit 1
+          fi
+
+          if ! jq -e --arg tag "${GITHUB_REF_NAME}" '
+            .version == $tag
+            and ([.pcr0, .pcr1, .pcr2] | all(type == "string" and test("\\A[0-9a-fA-F]{96}\\z")))
+          ' "${recorded}" > /dev/null; then
+            echo "::error::release-pcrs.json is not valid for ${GITHUB_REF_NAME}: it must name this tag and hold three 96-hex PCRs."
+            exit 1
+          fi
+
+          for n in 0 1 2; do
+            echo "pcr${n}=$(jq -r ".pcr${n} | ascii_downcase" "${recorded}")" >> "${GITHUB_OUTPUT}"
+          done
+
+  enclave:
+    name: Build enclave
+    needs: [guard]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/nitro-enclave-build.yaml
+    with:
+      runner: ubuntu-latest
+
+  docker:
+    name: Build image
+    needs: [guard, enclave]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-enclave-image.yaml
+    with:
+      runner: ubuntu-latest
+      # Must match the artifact name that the publish job downloads.
+      docker_archive_artifact_name: signer-with-enclave-archive
+      enclave_artifact_name: ${{ needs.enclave.outputs.image_artifact_name }}
+      enclave_file: ${{ needs.enclave.outputs.output_file }}
+      enclave_pcr0: ${{ needs.enclave.outputs.pcr0 }}
+      enclave_pcr1: ${{ needs.enclave.outputs.pcr1 }}
+      enclave_pcr2: ${{ needs.enclave.outputs.pcr2 }}
+
+  publish:
+    name: Publish to Cloudsmith
+    needs: [guard, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    # One publish per tag at a time. The outer image is not reproducible, so
+    # two runs could attest different digests for one version. The first step
+    # re-checks that the version is unpublished once this run holds the lock.
+    concurrency:
+      group: publish-image-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.guard.outputs.version }}
+    steps:
+      # The guard's check can race a run that published after the guard passed,
+      # so check again under the concurrency lock, before anything is pushed
+      # or attested. An unreadable answer fails closed.
+      - name: Refuse an already published version
+        run: |
+          set -euo pipefail
+
+          if out="$(skopeo inspect --raw "docker://${IMAGE}:${VERSION}" 2>&1)"; then
+            echo "::error::${IMAGE}:${VERSION} was published while this run waited."
+            exit 1
+          elif ! grep -q 'manifest unknown' <<<"${out}"; then
+            echo "::error::Could not check whether ${IMAGE}:${VERSION} exists: ${out}"
+            exit 1
+          fi
+
+      # No checkout: this job never runs code from the tag. The login action
+      # is taken from main for the same reason.
+      - name: Download Docker archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signer-with-enclave-archive
+          path: artifacts/image
+
+      # Serialize once so that every tag is copied from the same bytes.
+      - name: Materialize the built image as an OCI layout
+        id: prepare
+        run: |
+          set -euo pipefail
+
+          skopeo copy \
+            "docker-archive:./artifacts/image/signer-with-enclave.tar:nitro-enclave-signer/signer-with-enclave:smoke" \
+            "oci:${OCI_LAYOUT}:release" \
+            --digestfile /tmp/published-digest
+          echo "digest=$(cat /tmp/published-digest)" >> "${GITHUB_OUTPUT}"
+
+      # Before the login, so a mismatch fails without a registry credential.
+      # A missing label counts as a mismatch.
+      - name: Verify the image PCRs against the release record
+        env:
+          PCR0: ${{ needs.guard.outputs.pcr0 }}
+          PCR1: ${{ needs.guard.outputs.pcr1 }}
+          PCR2: ${{ needs.guard.outputs.pcr2 }}
+        run: |
+          set -euo pipefail
+
+          config="${RUNNER_TEMP}/image-config.json"
+          skopeo inspect --config "oci:${OCI_LAYOUT}:release" > "${config}"
+
+          mismatch=0
+          for n in 0 1 2; do
+            recorded_var="PCR${n}"
+            recorded="${!recorded_var}"
+            built="$(jq -r --arg key "enclave.pcr${n}" '(.config.Labels // {})[$key] // "" | ascii_downcase' "${config}")"
+            if [ -z "${recorded}" ] || [ "${built}" != "${recorded}" ]; then
+              echo "::error::PCR${n} of the built image is '${built}', but release-pcrs.json records '${recorded}'."
+              mismatch=1
+            fi
+          done
+          if [ "${mismatch}" -ne 0 ]; then
+            echo "::error::The image built here does not reproduce the release's enclave measurements, so it is not published."
+            exit 1
+          fi
+
+      - name: Login to Cloudsmith
+        uses: circlefin/arc-remote-signer/.github/actions/cloudsmith-login@main
+        with:
+          registry: ${{ env.REGISTRY }}
+
+      # Push untagged first and create tags last. A failed run then leaves no
+      # tag behind, and a published version is never moved to another digest.
+      - name: Push image by digest
+        env:
+          DIGEST: ${{ steps.prepare.outputs.digest }}
+        run: |
+          set -euo pipefail
+          skopeo copy --preserve-digests "oci:${OCI_LAYOUT}:release" "docker://${IMAGE}@${DIGEST}"
+
+      # Scan the local layout: Cloudsmith ingests pushes asynchronously and
+      # does not serve a pushed image's blobs back right away.
+      - name: Generate SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: oci-dir:${{ env.OCI_LAYOUT }}
+          artifact-name: sbom-signer-with-enclave.spdx.json
+          output-file: sbom-signer-with-enclave.spdx.json
+          upload-release-assets: false
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.prepare.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.prepare.outputs.digest }}
+          sbom-path: sbom-signer-with-enclave.spdx.json
+          push-to-registry: true
+
+      # Verify the digest-addressed image before the immutable version tag is
+      # created. A transient registry failure can then be retried without an
+      # existing version blocking the run.
+      - name: Verify pushed image digest
+        env:
+          DIGEST: ${{ steps.prepare.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          manifest="${RUNNER_TEMP}/manifest.json"
+          published="<unreadable>"
+          for attempt in 1 2 3 4 5; do
+            if skopeo inspect --raw "docker://${IMAGE}@${DIGEST}" > "${manifest}"; then
+              published="sha256:$(sha256sum "${manifest}" | cut -d' ' -f1)"
+              [ "${published}" = "${DIGEST}" ] && break
+            fi
+            sleep $((attempt * 5))
+          done
+          if [ "${published}" != "${DIGEST}" ]; then
+            echo "::error::The pushed manifest is ${published}, expected ${DIGEST}."
+            exit 1
+          fi
+
+      # This is the last fallible step. Re-running a prior failed step reuses
+      # the same archive until its one-day artifact retention expires. A full
+      # run after this step succeeds stops at the published-version guard.
+      - name: Tag published image
+        run: |
+          set -euo pipefail
+
+          skopeo copy --preserve-digests "oci:${OCI_LAYOUT}:release" "docker://${IMAGE}:${VERSION}"

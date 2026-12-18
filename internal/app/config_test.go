@@ -17,6 +17,8 @@ package app
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -473,4 +475,23 @@ func TestConfig_CustomValues(t *testing.T) {
 	require.Equal(t, "192.168.1.1", cfg.Public.Server.Host)
 	require.Equal(t, 9090, cfg.Public.Server.Port)
 	require.True(t, cfg.Profiler.Enabled)
+}
+
+func TestLoadConfig_DynamoDBTableName(t *testing.T) {
+	tests := map[string]struct{ yaml, env, want string }{
+		"default":                          {yaml: "{}", want: "watermarks"},
+		"file override":                    {yaml: "provider:\n  dynamodb:\n    tableName: devnet-validator-a", want: "devnet-validator-a"},
+		"environment without file setting": {yaml: "{}", env: "testnet-validator-a", want: "testnet-validator-a"},
+		"environment overrides file":       {yaml: "provider:\n  dynamodb:\n    tableName: devnet-validator-a", env: "testnet-validator-a", want: "testnet-validator-a"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("APP_PROVIDER_DYNAMODB_TABLENAME", tt.env)
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tt.yaml), 0600))
+			cfg := NewConfig()
+			config.LoadConfig(cfg, path)
+			require.Equal(t, tt.want, cfg.Provider.DynamoDB.TableName)
+		})
+	}
 }

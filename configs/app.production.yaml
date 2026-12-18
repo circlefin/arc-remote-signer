@@ -17,6 +17,8 @@ service:
     keyId: "00000000-0000-0000-0000-000000000000"
     algorithm: "ed25519"
 provider:
+  dynamodb:
+    tableName: watermarks
   enclave:
     startupTimeoutMS: 30000
     client:
