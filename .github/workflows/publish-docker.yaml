@@ -1,0 +1,23 @@
+name: Publish Docker
+
+# Publish the signer image for a release tag to the public Cloudsmith
+# repository:
+#
+#   gh workflow run publish-docker.yaml --ref vX.Y.Z
+#
+# This file is only a trigger. The publishing steps live in publish-image.yaml
+# on main, and the Cloudsmith OIDC trust accepts only that workflow. A tag
+# that edits this file cannot publish anything different.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: circlefin/arc-remote-signer/.github/workflows/publish-image.yaml@main

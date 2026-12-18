@@ -176,3 +176,11 @@ func assertProductionIgnoresEndpoint(t *testing.T, unsafeEndpoint string) {
 	require.Nil(t, safeConfig.BaseEndpoint)
 	require.Nil(t, secretsmanager.NewFromConfig(safeConfig).Options().BaseEndpoint)
 }
+
+func TestProductionDynamoDBTableOverride(t *testing.T) {
+	t.Setenv("APP_PROVIDER_DYNAMODB_TABLENAME", "prod-validator-a")
+	cfg := NewConfig()
+	config.LoadConfig(cfg, filepath.Join("..", "..", "configs", "app.production.yaml"))
+	applyBuildPolicy(cfg)
+	require.Equal(t, "prod-validator-a", cfg.Provider.DynamoDB.TableName)
+}

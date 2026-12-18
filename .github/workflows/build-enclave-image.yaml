@@ -8,8 +8,9 @@ on:
         value: ${{ jobs.build.outputs.docker_archive_artifact_name }}
     inputs:
       runner:
+        description: Runner label for the build job.
         type: string
-        default: ubuntu-latest
+        required: true
       docker_archive_artifact_name:
         description: Artifact name for an optional signer-with-enclave docker archive upload
         type: string
@@ -40,16 +41,17 @@ jobs:
       docker_archive_artifact_name: ${{ steps.archive_meta.outputs.name }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Keep before the artifact download: setup checks out again and cleans the workspace.
+      - name: Set up runner
+        uses: ./.github/actions/runner-setup
 
       - name: Download EIF artifact
         uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
         with:
           name: ${{ inputs.enclave_artifact_name }}
           path: artifacts/${{ inputs.enclave_artifact_name }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
 
       - name: Build image
         id: build
