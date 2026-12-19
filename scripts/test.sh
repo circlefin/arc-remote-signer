@@ -46,7 +46,7 @@ if ! command -v mockgen || [[ "$(mockgen -version)" != "v$MOCKGEN_VERSION" ]]; t
   go install github.com/golang/mock/mockgen@v${MOCKGEN_VERSION}
 fi
 if ! command -v go-junit-report || [[ "$(go-junit-report -version | awk '{print $2}' | cut -d "-" -f 1)" != "v$GO_JUNIT_REPORT_VERSION" ]]; then
-  echo "mockgen is either not installed or installed a wrong version. Installing version $GO_JUNIT_REPORT_VERSION."
+  echo "go-junit-report is missing or has the wrong version. Installing version $GO_JUNIT_REPORT_VERSION."
   go install github.com/jstemmer/go-junit-report/v2@v${GO_JUNIT_REPORT_VERSION}
 fi
 if ! command -v go-ignore-cov; then
