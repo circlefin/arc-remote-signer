@@ -348,9 +348,13 @@ check 'The merge identifies the production profile path for an invalid mode head
 check 'The merge rejects a missing production profile.' missing_production_profile_is_rejected
 check 'The merge rejects an empty base profile.' empty_base_profile_is_rejected
 unreadable_profile_description='The merge identifies each unreadable profile path.'
-if [ "$(id -u)" -eq 0 ]; then
+# Probe the same permission check as the merge script on this filesystem.
+read_probe="$work_dir/read-probe"
+printf 'probe\n' >"$read_probe"
+chmod 000 "$read_probe"
+if [ -r "$read_probe" ]; then
     skip_check "$unreadable_profile_description" \
-        'Root can read files without read permission.'
+        'The process can still read files after chmod 000.'
 else
     check "$unreadable_profile_description" unreadable_profiles_are_rejected
 fi
